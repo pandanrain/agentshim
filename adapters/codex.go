@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pandanrain/agentshim"
@@ -23,46 +24,140 @@ func (CodexAdapter) Aliases() []string   { return []string{"cdx"} }
 func (CodexAdapter) Name() string        { return "Codex" }
 func (CodexAdapter) MaxConcurrency() int { return 0 }
 
-func (CodexAdapter) LookPath() (string, error) {
-	home, _ := os.UserHomeDir()
-	daemonBins := lookCodexDaemonReleases(home)
+var (
+	codexSystemBinPaths = []string{"/opt/homebrew/bin/codex", "/usr/local/bin/codex"}
+	codexSystemAppDirs  = []string{"/Applications"}
+)
 
+type codexCandidate struct {
+	path     string
+	ver      [3]int
+	pre      string
+	hasVer   bool
+	priority int
+}
+
+func (CodexAdapter) LookPath() (string, error) {
 	if explicit := strings.TrimSpace(os.Getenv("CODEX_BIN")); explicit != "" {
 		if p, err := exec.LookPath(explicit); err == nil {
 			return p, nil
 		}
 	}
-	if p, err := exec.LookPath("codex"); err == nil {
-		if len(daemonBins) > 0 {
-			if dVer, dPre, dOK := codexBinaryVersion(daemonBins[0]); dOK {
-				if pVer, pPre, pOK := codexBinaryVersion(p); !pOK || compareCodexSemver(dVer, dPre, pVer, pPre) > 0 {
-					return daemonBins[0], nil
-				}
-			}
-		}
-		return p, nil
+
+	home, _ := os.UserHomeDir()
+	candidates := collectCodexCandidates(home)
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("codex binary not found in PATH or standard locations")
 	}
 
-	var candidates []string
-	if home != "" {
-		candidates = append(candidates, filepath.Join(home, ".local", "bin", "codex"))
+	best := candidates[0]
+	for _, cand := range candidates[1:] {
+		if isBetterCodexCandidate(cand, best) {
+			best = cand
+		}
 	}
-	candidates = append(candidates, daemonBins...)
-	candidates = append(candidates, "/opt/homebrew/bin/codex", "/usr/local/bin/codex")
+	return best.path, nil
+}
+
+func collectCodexCandidates(home string) []codexCandidate {
+	var rawPaths []string
+	if p, err := exec.LookPath("codex"); err == nil {
+		rawPaths = append(rawPaths, p)
+	}
+	if home != "" {
+		rawPaths = append(rawPaths, filepath.Join(home, ".local", "bin", "codex"))
+	}
+	rawPaths = append(rawPaths, lookCodexDaemonReleases(home)...)
+	rawPaths = append(rawPaths, codexSystemBinPaths...)
 	if runtime.GOOS == "darwin" {
-		appDirs := []string{"/Applications"}
+		appDirs := append([]string(nil), codexSystemAppDirs...)
 		if home != "" {
 			appDirs = append(appDirs, filepath.Join(home, "Applications"))
 		}
 		for _, dir := range appDirs {
-			candidates = append(candidates,
+			if strings.TrimSpace(dir) == "" {
+				continue
+			}
+			rawPaths = append(rawPaths,
 				filepath.Join(dir, "ChatGPT.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
 				filepath.Join(dir, "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex"),
+				filepath.Join(dir, "ChatGPT.app", "Contents", "Resources", "codex"),
+				filepath.Join(dir, "Codex.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
+				filepath.Join(dir, "Codex.app", "Contents", "Resources", "codex-cli", "bin", "codex"),
 				filepath.Join(dir, "Codex.app", "Contents", "Resources", "codex"),
 			)
 		}
 	}
-	return lookBinary("CODEX_BIN", "codex", candidates)
+
+	seen := make(map[string]bool, len(rawPaths))
+	var validPaths []string
+	for _, candidate := range rawPaths {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		resolved, err := exec.LookPath(candidate)
+		if err != nil {
+			continue
+		}
+		dedupKey := filepath.Clean(resolved)
+		if realPath, err := filepath.EvalSymlinks(resolved); err == nil && realPath != "" {
+			dedupKey = filepath.Clean(realPath)
+		}
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
+		validPaths = append(validPaths, resolved)
+	}
+	if len(validPaths) == 0 {
+		return nil
+	}
+
+	results := make([]codexCandidate, len(validPaths))
+	if len(validPaths) == 1 {
+		ver, pre, ok := codexBinaryVersion(validPaths[0])
+		results[0] = codexCandidate{
+			path:     validPaths[0],
+			ver:      ver,
+			pre:      pre,
+			hasVer:   ok,
+			priority: 0,
+		}
+		return results
+	}
+
+	var wg sync.WaitGroup
+	for i, p := range validPaths {
+		wg.Add(1)
+		go func(idx int, binPath string) {
+			defer wg.Done()
+			ver, pre, ok := codexBinaryVersion(binPath)
+			results[idx] = codexCandidate{
+				path:     binPath,
+				ver:      ver,
+				pre:      pre,
+				hasVer:   ok,
+				priority: idx,
+			}
+		}(i, p)
+	}
+	wg.Wait()
+	return results
+}
+
+func isBetterCodexCandidate(a, b codexCandidate) bool {
+	if a.hasVer && !b.hasVer {
+		return true
+	}
+	if !a.hasVer && b.hasVer {
+		return false
+	}
+	if a.hasVer && b.hasVer {
+		if cmp := compareCodexSemver(a.ver, a.pre, b.ver, b.pre); cmp != 0 {
+			return cmp > 0
+		}
+	}
+	return a.priority < b.priority
 }
 
 func (a CodexAdapter) Probe(ctx context.Context) agentshim.ProbeResult {
@@ -178,7 +273,7 @@ func lookCodexDaemonReleases(home string) []string {
 	type releaseCandidate struct {
 		path string
 		ver  [3]int
-		pre  bool
+		pre  string
 	}
 	var found []releaseCandidate
 	for _, entry := range entries {
@@ -203,22 +298,22 @@ func lookCodexDaemonReleases(home string) []string {
 	return out
 }
 
-func codexBinaryVersion(binPath string) ([3]int, bool, bool) {
+func codexBinaryVersion(binPath string) ([3]int, string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath, "--version")
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
-		return [3]int{}, false, false
+		return [3]int{}, "", false
 	}
 	return parseCodexSemver(string(out))
 }
 
-func parseCodexSemver(raw string) ([3]int, bool, bool) {
+func parseCodexSemver(raw string) ([3]int, string, bool) {
 	for _, field := range strings.Fields(raw) {
 		token := strings.TrimPrefix(strings.TrimSpace(field), "v")
-		core, _, hasPre := strings.Cut(token, "-")
+		core, suffix, hasPre := strings.Cut(token, "-")
 		parts := strings.Split(core, ".")
 		if len(parts) != 3 {
 			continue
@@ -234,13 +329,20 @@ func parseCodexSemver(raw string) ([3]int, bool, bool) {
 			nums[i] = n
 		}
 		if valid {
-			return nums, hasPre, true
+			pre := ""
+			if hasPre {
+				lower := strings.ToLower(suffix)
+				if strings.Contains(lower, "alpha") || strings.Contains(lower, "beta") || strings.Contains(lower, "rc") {
+					pre = lower
+				}
+			}
+			return nums, pre, true
 		}
 	}
-	return [3]int{}, false, false
+	return [3]int{}, "", false
 }
 
-func compareCodexSemver(a [3]int, aPre bool, b [3]int, bPre bool) int {
+func compareCodexSemver(a [3]int, aPre string, b [3]int, bPre string) int {
 	for i := 0; i < 3; i++ {
 		if a[i] != b[i] {
 			if a[i] > b[i] {
@@ -252,8 +354,42 @@ func compareCodexSemver(a [3]int, aPre bool, b [3]int, bPre bool) int {
 	if aPre == bPre {
 		return 0
 	}
-	if !aPre {
+	if aPre == "" {
 		return 1
 	}
-	return -1
+	if bPre == "" {
+		return -1
+	}
+	aParts := strings.Split(aPre, ".")
+	bParts := strings.Split(bPre, ".")
+	maxLen := len(aParts)
+	if len(bParts) > maxLen {
+		maxLen = len(bParts)
+	}
+	for i := 0; i < maxLen; i++ {
+		if i >= len(aParts) {
+			return -1
+		}
+		if i >= len(bParts) {
+			return 1
+		}
+		aNum, aErr := strconv.Atoi(aParts[i])
+		bNum, bErr := strconv.Atoi(bParts[i])
+		if aErr == nil && bErr == nil {
+			if aNum != bNum {
+				if aNum > bNum {
+					return 1
+				}
+				return -1
+			}
+			continue
+		}
+		if aParts[i] != bParts[i] {
+			if aParts[i] > bParts[i] {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }

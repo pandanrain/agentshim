@@ -1,6 +1,8 @@
 package adapters
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -101,5 +103,23 @@ func TestParseDeepSeekDumpConfigModels(t *testing.T) {
 	got := parseDeepSeekDumpConfigModels(dump)
 	if len(got) != 1 || got[0].Value != "deepseek-flash" || got[0].Label != "DeepSeek Flash" || got[0].EffortMode != "none" {
 		t.Fatalf("unexpected deepseek model: %+v", got)
+	}
+}
+
+func TestProbeCodexModelsFromDiskIgnoresNestedSectionModel(t *testing.T) {
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	cfg := "model_reasoning_effort = \"high\"\n[profiles.fast]\nmodel = \"nested-should-ignore\"\n"
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache := `{"models":[{"slug":"gpt-6.3-astra","visibility":"list"}]}`
+	if err := os.WriteFile(filepath.Join(codexHome, "models_cache.json"), []byte(cache), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	models, def := probeCodexModelsFromDisk()
+	if len(models) != 1 || def != "gpt-6.3-astra" {
+		t.Fatalf("probeCodexModelsFromDisk() = (%+v, %q), want default gpt-6.3-astra", models, def)
 	}
 }

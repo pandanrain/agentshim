@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -214,5 +215,59 @@ env:
 	}
 	if !strings.Contains(runRes.Text, "ok:1:clean") && runRes.Text != "done" {
 		t.Fatalf("unexpected plugin text: %q", runRes.Text)
+	}
+}
+
+func TestCodexAdapterLookPathPrefersNewestCandidate(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS app bundle lookup test")
+	}
+	origBins := codexSystemBinPaths
+	origApps := codexSystemAppDirs
+	appsDir := t.TempDir()
+	codexSystemBinPaths = nil
+	codexSystemAppDirs = []string{appsDir}
+	t.Cleanup(func() {
+		codexSystemBinPaths = origBins
+		codexSystemAppDirs = origApps
+	})
+
+	homeDir := t.TempDir()
+	pathDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PATH", pathDir)
+	t.Setenv("CODEX_BIN", "")
+
+	oldBin := filepath.Join(pathDir, "codex")
+	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\necho 'codex-cli 0.133.0'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	bundledBin := filepath.Join(appsDir, "ChatGPT.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex")
+	if err := os.MkdirAll(filepath.Dir(bundledBin), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundledBin, []byte("#!/bin/sh\necho 'codex-cli 0.180.0-alpha.5.1'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var adapter CodexAdapter
+	if got, err := adapter.LookPath(); err != nil || got != bundledBin {
+		t.Fatalf("LookPath() = %q, %v, want %q", got, err, bundledBin)
+	}
+
+	// Explicit CODEX_BIN override takes precedence over version comparison.
+	t.Setenv("CODEX_BIN", oldBin)
+	if got, err := adapter.LookPath(); err != nil || got != oldBin {
+		t.Fatalf("LookPath() with CODEX_BIN = %q, %v, want %q", got, err, oldBin)
+	}
+	t.Setenv("CODEX_BIN", "")
+
+	// Newer PATH binary wins over bundled CLI.
+	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\necho 'codex-cli 0.181.0'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := adapter.LookPath(); err != nil || got != oldBin {
+		t.Fatalf("LookPath() with newer PATH = %q, %v, want %q", got, err, oldBin)
 	}
 }

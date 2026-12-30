@@ -205,7 +205,13 @@ func probeCodexModelsFromDisk() ([]agentshim.ModelOption, string) {
 	if cfgRaw, err := os.ReadFile(filepath.Join(codexHome, "config.toml")); err == nil {
 		for _, line := range strings.Split(string(cfgRaw), "\n") {
 			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "#") || !strings.Contains(trimmed, "=") {
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "[") {
+				break
+			}
+			if !strings.Contains(trimmed, "=") {
 				continue
 			}
 			k, v, ok := strings.Cut(trimmed, "=")
